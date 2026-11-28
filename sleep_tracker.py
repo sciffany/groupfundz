@@ -7,11 +7,13 @@ hold you accountable.
 
 Events logged:
     app_start         - when the tracker process starts (always, regardless of window)
-    activity          - the timestamp of the most recent mouse/keyboard event inside
-                        the tracking window. Saved locally every FLUSH_INTERVAL_SECONDS.
-                        Uploaded when input has been idle for IDLE_FLUSH_SECONDS, at the
-                        end of the window, on shutdown/exit, or on the next launch if a
-                        previous flush never reached the server.
+    activity          - the latest mouse/keyboard timestamp for each night inside the
+                        tracking window. One unsent time per night is saved locally
+                        every FLUSH_INTERVAL_SECONDS. A night is uploaded once input
+                        has been idle for IDLE_FLUSH_SECONDS, once that night has
+                        ended, on shutdown/exit, or on the next launch if a flush
+                        never reached the server. A later night does not replace an
+                        earlier night that is still waiting to upload.
     system_shutdown   - OS is shutting down, restarting, or logging out
     app_close         - tracker exited without a system shutdown (unload / quit / kill)
 
@@ -120,7 +122,7 @@ import threading
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 # sitecustomize / a .pth file may have imported urllib before OpenSSL was
 # searchable, in which case HTTPSHandler is missing even though `ssl` works.
@@ -183,13 +185,13 @@ USER_NAME = os.environ.get("USER_NAME") or socket.gethostname()
 WINDOW_START_HOUR = int(os.environ.get("WINDOW_START_HOUR", "20"))  # 8pm
 WINDOW_END_HOUR = int(os.environ.get("WINDOW_END_HOUR", "6"))       # 6am
 
-# How often the latest in-window activity timestamp is written to a local file.
+# How often unsent per-night activity timestamps are written to a local file.
 # This does not contact the server.
 FLUSH_INTERVAL_SECONDS = int(os.environ.get("FLUSH_INTERVAL_SECONDS", "30"))
 
-# Upload that timestamp once input has stopped this long. Also uploaded at the
-# end of the window, on shutdown/exit, and on the next launch if a flush was
-# missed. The gap lets Neon suspend between writes.
+# Upload a night's timestamp once input has stopped this long. Also uploaded
+# once that night has ended, on shutdown/exit, and on the next launch if a
+# flush was missed. The gap lets Neon suspend between writes.
 IDLE_FLUSH_SECONDS = int(os.environ.get("IDLE_FLUSH_SECONDS", "180"))
 
 # After a failed upload, wait this long before trying again so a down server
@@ -457,13 +459,30 @@ def in_window(now_local: datetime) -> bool:
     return h >= WINDOW_START_HOUR or h < WINDOW_END_HOUR
 
 
-def should_upload_activity(*, in_window_now: bool, idle: bool, has_unsent: bool) -> bool:
-    """Upload outside the window (end-of-night or a missed flush) or once idle."""
-    if not has_unsent:
-        return False
-    if not in_window_now:
+def night_anchor(now_local: datetime) -> date | None:
+    """Calendar date the tracking night started, or None outside the window.
+
+    A window that wraps midnight still belongs to the evening it started, so
+    2am is the previous calendar date and 9pm the next evening is a new night.
+    """
+    if not in_window(now_local):
+        return None
+    if WINDOW_START_HOUR <= WINDOW_END_HOUR or now_local.hour >= WINDOW_START_HOUR:
+        return now_local.date()
+    return now_local.date() - timedelta(days=1)
+
+
+def night_has_ended(event_time: datetime, now: datetime) -> bool:
+    """Return True when `event_time` is from a night that is no longer current."""
+    event_night = night_anchor(event_time.astimezone())
+    if event_night is None:
         return True
-    return idle
+    return event_night != night_anchor(now.astimezone())
+
+
+def should_upload_activity(*, night_ended: bool, idle: bool) -> bool:
+    """Upload a saved timestamp once its night has ended, or once input is idle."""
+    return night_ended or idle
 
 
 def _pending_path(user_name: str) -> Path:
@@ -473,27 +492,48 @@ def _pending_path(user_name: str) -> Path:
     return Path(__file__).resolve().parent / f".sleep-tracker-pending-{safe}.json"
 
 
+def _coerce_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        event_time = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if event_time.tzinfo is None:
+        event_time = event_time.replace(tzinfo=timezone.utc)
+    return event_time.astimezone(timezone.utc)
+
+
 class ActivityTracker:
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
         self._lock = threading.Lock()
         self._pending_path = _pending_path(USER_NAME)
         saved = self._read_checkpoint()
-        # A timestamp loaded from disk has not been confirmed uploaded.
-        self._last_activity: datetime | None = saved
-        self._last_uploaded: datetime | None = None
-        self._checkpointed: datetime | None = saved
+        # Timestamps loaded from disk have not been confirmed uploaded.
+        # One entry per night; a later night must not erase an earlier one.
+        self._pending: dict[date, datetime] = saved
+        self._checkpointed: dict[date, datetime] = dict(saved)
         self._retry_after: datetime | None = None
         self.stop_event = threading.Event()
 
     def on_activity(self, *_args, **_kwargs) -> None:
         # Called from pynput listener threads on every mouse/key event.
         # Keep this hot path trivial; the flush loop does the disk and network work.
-        if not in_window(datetime.now()):
+        self.note_activity(datetime.now(timezone.utc))
+
+    def note_activity(self, when: datetime) -> None:
+        """Remember `when` if it falls in the window. Same night replaces; a new night is kept beside it."""
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        when = when.astimezone(timezone.utc)
+        night = night_anchor(when.astimezone())
+        if night is None:
             return
-        ts = datetime.now(timezone.utc)
         with self._lock:
-            self._last_activity = ts
+            current = self._pending.get(night)
+            if current is None or when > current:
+                self._pending[night] = when
             self._retry_after = None
 
     def log_event(self, event_type: str, event_time: datetime | None = None) -> bool:
@@ -532,106 +572,99 @@ class ActivityTracker:
             log.error("failed to log %s: %s%s", event_type, exc, extra)
         return False
 
-    def _read_checkpoint(self) -> datetime | None:
+    def _read_checkpoint(self) -> dict[date, datetime]:
         try:
             raw = json.loads(self._pending_path.read_text(encoding="utf-8"))
-            event_time = datetime.fromisoformat(raw["eventTime"])
         except FileNotFoundError:
-            return None
-        except (OSError, ValueError, KeyError, TypeError) as exc:
+            return {}
+        except (OSError, ValueError) as exc:
             log.warning("ignoring unreadable activity checkpoint: %s", exc)
-            return None
-        if event_time.tzinfo is None:
-            event_time = event_time.replace(tzinfo=timezone.utc)
-        return event_time
+            return {}
+        if not isinstance(raw, dict):
+            log.warning("ignoring unreadable activity checkpoint: expected an object")
+            return {}
+        # Older builds stored a single {"eventTime": "..."}.
+        values = raw.get("pending", [raw["eventTime"]] if "eventTime" in raw else None)
+        if not isinstance(values, list):
+            log.warning("ignoring unreadable activity checkpoint: pending is not a list")
+            return {}
+        pending: dict[date, datetime] = {}
+        for value in values:
+            event_time = _coerce_timestamp(value)
+            if event_time is None:
+                log.warning("ignoring unreadable activity checkpoint entry: %r", value)
+                continue
+            night = night_anchor(event_time.astimezone()) or event_time.astimezone().date()
+            current = pending.get(night)
+            if current is None or event_time > current:
+                pending[night] = event_time
+        return pending
 
-    def _write_checkpoint(self, event_time: datetime) -> None:
-        payload = json.dumps({"eventTime": event_time.isoformat()})
+    def _write_checkpoint(self, pending: dict[date, datetime]) -> None:
+        if not pending:
+            try:
+                self._pending_path.unlink()
+            except FileNotFoundError:
+                pass
+            return
+        times = [pending[night].astimezone(timezone.utc).isoformat() for night in sorted(pending)]
+        payload = json.dumps({"pending": times})
         tmp = self._pending_path.with_suffix(".json.tmp")
         tmp.write_text(payload, encoding="utf-8")
         tmp.replace(self._pending_path)
 
-    def _delete_checkpoint(self) -> None:
-        try:
-            self._pending_path.unlink()
-        except FileNotFoundError:
-            pass
+    def _sync_checkpoint(self) -> None:
         with self._lock:
-            self._checkpointed = None
-
-    def _checkpoint_unsent(self) -> None:
-        with self._lock:
-            latest = self._last_activity
-            uploaded = self._last_uploaded
-            saved = self._checkpointed
-        if latest is None or (uploaded is not None and latest <= uploaded):
-            return
-        if saved is not None and latest <= saved:
-            return
+            pending = dict(self._pending)
+            if pending == self._checkpointed:
+                return
         try:
-            self._write_checkpoint(latest)
+            self._write_checkpoint(pending)
         except OSError as exc:
             log.error("failed to save activity checkpoint: %s", exc)
             return
         with self._lock:
-            self._checkpointed = latest
+            self._checkpointed = pending
 
-    def _finish_upload(self, uploaded: datetime) -> None:
+    def _drop_uploaded(self, night: date, uploaded: datetime) -> None:
         with self._lock:
-            if self._last_uploaded is None or uploaded > self._last_uploaded:
-                self._last_uploaded = uploaded
-            latest = self._last_activity
-            still_unsent = latest is not None and latest > self._last_uploaded
-        if still_unsent and latest is not None:
-            try:
-                self._write_checkpoint(latest)
-            except OSError as exc:
-                log.error("failed to save activity checkpoint: %s", exc)
-                return
-            with self._lock:
-                self._checkpointed = latest
-            return
-        self._delete_checkpoint()
+            current = self._pending.get(night)
+            if current is not None and current <= uploaded:
+                del self._pending[night]
 
     def _upload_unsent(self, *, force: bool) -> None:
+        self._sync_checkpoint()
         with self._lock:
-            latest = self._last_activity
-            uploaded = self._last_uploaded
-            retry_after = self._retry_after
-        if latest is None or (uploaded is not None and latest <= uploaded):
-            return
-        now = datetime.now(timezone.utc)
-        if not force:
-            if retry_after is not None and now < retry_after:
+            if not self._pending:
                 return
-            idle = now - latest >= timedelta(seconds=IDLE_FLUSH_SECONDS)
-            if not should_upload_activity(
-                in_window_now=in_window(datetime.now()),
-                idle=idle,
-                has_unsent=True,
+            now = datetime.now(timezone.utc)
+            if not force and self._retry_after is not None and now < self._retry_after:
+                return
+            snapshot = sorted(self._pending.items(), key=lambda item: item[1])
+        for night, event_time in snapshot:
+            now = datetime.now(timezone.utc)
+            if not force and not should_upload_activity(
+                night_ended=night_has_ended(event_time, now),
+                idle=now - event_time >= timedelta(seconds=IDLE_FLUSH_SECONDS),
             ):
+                continue
+            if not self.log_event("activity", event_time):
+                with self._lock:
+                    self._retry_after = datetime.now(timezone.utc) + timedelta(
+                        seconds=_UPLOAD_RETRY_SECONDS
+                    )
                 return
-        try:
-            self._write_checkpoint(latest)
-        except OSError as exc:
-            log.error("failed to save activity checkpoint: %s", exc)
-        if self.log_event("activity", latest):
-            self._finish_upload(latest)
+            self._drop_uploaded(night, event_time)
             with self._lock:
                 self._retry_after = None
-            return
-        with self._lock:
-            self._retry_after = datetime.now(timezone.utc) + timedelta(
-                seconds=_UPLOAD_RETRY_SECONDS
-            )
+            self._sync_checkpoint()
 
     def flush_pending(self) -> None:
-        """Upload the latest activity now. Used on exit and on launch."""
+        """Upload every unsent night now. Used on exit and on launch."""
         self._upload_unsent(force=True)
 
     def flush_loop(self) -> None:
         while not self.stop_event.is_set():
-            self._checkpoint_unsent()
             self._upload_unsent(force=False)
             self.stop_event.wait(FLUSH_INTERVAL_SECONDS)
 
@@ -651,8 +684,9 @@ def main() -> None:
         IDLE_FLUSH_SECONDS,
         getattr(ssl, "OPENSSL_VERSION", "unknown"),
     )
-    # A crash or kill leaves the last timestamp on disk. Send it before doing
-    # anything else so a relaunch while the user is still typing cannot drop it.
+    # A crash or kill leaves unsent per-night timestamps on disk. Send them
+    # before doing anything else so a relaunch while the user is still typing
+    # cannot drop them.
     tracker.flush_pending()
     tracker.log_event("app_start")
 

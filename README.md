@@ -12,7 +12,7 @@ happened, plus the timestamp.
 | event              | when                                                                 |
 |--------------------|----------------------------------------------------------------------|
 | `app_start`        | when the tracker starts (always)                                     |
-| `activity`         | timestamp of most recent input, saved locally every 30s. Uploaded once input has been idle for 3 minutes, at 6:00 AM, on exit, or on the next launch if that upload never landed. Only in-window |
+| `activity`         | latest input time for each night, one unsent timestamp per night, saved locally every 30s. Uploaded once input has been idle for 3 minutes, once that night has ended (6:00 AM, or the next night starts), on exit, or on the next launch if that upload never landed. Only in-window |
 | `system_shutdown`  | OS is shutting down, restarting, or logging out                      |
 | `app_close`        | tracker exited *without* a system shutdown — SIGINT, `launchctl unload`, or kill |
 
@@ -216,9 +216,9 @@ Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe'" |
   the script in the foreground to see the traceback:
   `.\.venv\Scripts\python.exe .\sleep_tracker.py`
 - `system_shutdown` may not appear at logoff — `pythonw.exe` can be
-  killed before the ingest POST finishes. The latest activity timestamp
-  is also kept in `.sleep-tracker-pending-<username>.json` and uploaded
-  on the next launch. Scoring still uses that `activity` row (a missing
+  killed before the ingest POST finishes. Unsent activity timestamps
+  (one per night) are also kept in `.sleep-tracker-pending-<username>.json`
+  and uploaded on the next launch. Scoring still uses that `activity` row (a missing
   close event is *not* treated as cheating).
 - `Register-ScheduledTask : Access is denied` — you're trying to
   register under a different user. The install script scopes the task
@@ -302,8 +302,8 @@ python sleep_tracker.py
 | `USER_NAME`            | hostname       | must match the hunt-fund account username    |
 | `WINDOW_START_HOUR`    | `20`           | local-hour when activity logging turns on   |
 | `WINDOW_END_HOUR`      | `6`            | local-hour when activity logging turns off  |
-| `FLUSH_INTERVAL_SECONDS` | `30`         | how often the latest activity time is saved locally |
-| `IDLE_FLUSH_SECONDS`   | `180`          | upload activity after input has been idle this long |
+| `FLUSH_INTERVAL_SECONDS` | `30`         | how often unsent per-night activity times are saved locally |
+| `IDLE_FLUSH_SECONDS`   | `180`          | upload the current night after input has been idle this long |
 | `SLEEP_TRACKER_LOG`    | stdout         | optional local log file path                |
 
 ## Querying who was up last night
