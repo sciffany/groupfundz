@@ -7,9 +7,11 @@ hold you accountable.
 
 Events logged:
     app_start         - when the tracker process starts (always, regardless of window)
-    activity          - the timestamp of the most recent mouse/keyboard event,
-                        flushed at most once every FLUSH_INTERVAL_SECONDS while inside
-                        the tracking window
+    activity          - the timestamp of the most recent mouse/keyboard event inside
+                        the tracking window. Saved locally every FLUSH_INTERVAL_SECONDS.
+                        Uploaded when input has been idle for IDLE_FLUSH_SECONDS, at the
+                        end of the window, on shutdown/exit, or on the next launch if a
+                        previous flush never reached the server.
     system_shutdown   - OS is shutting down, restarting, or logging out
     app_close         - tracker exited without a system shutdown (unload / quit / kill)
 
@@ -118,7 +120,7 @@ import threading
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # sitecustomize / a .pth file may have imported urllib before OpenSSL was
 # searchable, in which case HTTPSHandler is missing even though `ssl` works.
@@ -181,10 +183,18 @@ USER_NAME = os.environ.get("USER_NAME") or socket.gethostname()
 WINDOW_START_HOUR = int(os.environ.get("WINDOW_START_HOUR", "20"))  # 8pm
 WINDOW_END_HOUR = int(os.environ.get("WINDOW_END_HOUR", "6"))       # 6am
 
-# Max frequency for writing "activity" rows. We only ever record the *latest*
-# activity timestamp seen in the last interval, so we get one row per interval
-# during which the user was active.
+# How often the latest in-window activity timestamp is written to a local file.
+# This does not contact the server.
 FLUSH_INTERVAL_SECONDS = int(os.environ.get("FLUSH_INTERVAL_SECONDS", "30"))
+
+# Upload that timestamp once input has stopped this long. Also uploaded at the
+# end of the window, on shutdown/exit, and on the next launch if a flush was
+# missed. The gap lets Neon suspend between writes.
+IDLE_FLUSH_SECONDS = int(os.environ.get("IDLE_FLUSH_SECONDS", "180"))
+
+# After a failed upload, wait this long before trying again so a down server
+# does not pin compute with retries.
+_UPLOAD_RETRY_SECONDS = 300
 
 LOG_FILE = os.environ.get("SLEEP_TRACKER_LOG")
 
@@ -447,22 +457,46 @@ def in_window(now_local: datetime) -> bool:
     return h >= WINDOW_START_HOUR or h < WINDOW_END_HOUR
 
 
+def should_upload_activity(*, in_window_now: bool, idle: bool, has_unsent: bool) -> bool:
+    """Upload outside the window (end-of-night or a missed flush) or once idle."""
+    if not has_unsent:
+        return False
+    if not in_window_now:
+        return True
+    return idle
+
+
+def _pending_path(user_name: str) -> Path:
+    safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in user_name).strip("_")
+    if not safe:
+        safe = "user"
+    return Path(__file__).resolve().parent / f".sleep-tracker-pending-{safe}.json"
+
+
 class ActivityTracker:
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
         self._lock = threading.Lock()
-        self._last_activity: datetime | None = None
-        self._last_flushed: datetime | None = None
+        self._pending_path = _pending_path(USER_NAME)
+        saved = self._read_checkpoint()
+        # A timestamp loaded from disk has not been confirmed uploaded.
+        self._last_activity: datetime | None = saved
+        self._last_uploaded: datetime | None = None
+        self._checkpointed: datetime | None = saved
+        self._retry_after: datetime | None = None
         self.stop_event = threading.Event()
 
     def on_activity(self, *_args, **_kwargs) -> None:
         # Called from pynput listener threads on every mouse/key event.
-        # Keep this hot path trivial; the flush loop does the network work.
+        # Keep this hot path trivial; the flush loop does the disk and network work.
+        if not in_window(datetime.now()):
+            return
         ts = datetime.now(timezone.utc)
         with self._lock:
             self._last_activity = ts
+            self._retry_after = None
 
-    def log_event(self, event_type: str, event_time: datetime | None = None) -> None:
+    def log_event(self, event_type: str, event_time: datetime | None = None) -> bool:
         event_time = event_time or datetime.now(timezone.utc)
         payload = {
             "username": USER_NAME,
@@ -484,6 +518,7 @@ class ActivityTracker:
             with _OPENER.open(request, timeout=15) as response:
                 response.read()
             log.info("logged %s at %s", event_type, event_time.isoformat())
+            return True
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")[:200]
             log.error("failed to log %s: HTTP %s %s", event_type, exc.code, body)
@@ -495,21 +530,109 @@ class ActivityTracker:
                     "python.org, delete .venv, and rerun install-windows.ps1)"
                 )
             log.error("failed to log %s: %s%s", event_type, exc, extra)
+        return False
 
-    def flush_pending(self) -> None:
-        if not in_window(datetime.now()):
-            return
+    def _read_checkpoint(self) -> datetime | None:
+        try:
+            raw = json.loads(self._pending_path.read_text(encoding="utf-8"))
+            event_time = datetime.fromisoformat(raw["eventTime"])
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log.warning("ignoring unreadable activity checkpoint: %s", exc)
+            return None
+        if event_time.tzinfo is None:
+            event_time = event_time.replace(tzinfo=timezone.utc)
+        return event_time
+
+    def _write_checkpoint(self, event_time: datetime) -> None:
+        payload = json.dumps({"eventTime": event_time.isoformat()})
+        tmp = self._pending_path.with_suffix(".json.tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(self._pending_path)
+
+    def _delete_checkpoint(self) -> None:
+        try:
+            self._pending_path.unlink()
+        except FileNotFoundError:
+            pass
+        with self._lock:
+            self._checkpointed = None
+
+    def _checkpoint_unsent(self) -> None:
         with self._lock:
             latest = self._last_activity
-        if latest is not None and (
-            self._last_flushed is None or latest > self._last_flushed
-        ):
-            self.log_event("activity", latest)
-            self._last_flushed = latest
+            uploaded = self._last_uploaded
+            saved = self._checkpointed
+        if latest is None or (uploaded is not None and latest <= uploaded):
+            return
+        if saved is not None and latest <= saved:
+            return
+        try:
+            self._write_checkpoint(latest)
+        except OSError as exc:
+            log.error("failed to save activity checkpoint: %s", exc)
+            return
+        with self._lock:
+            self._checkpointed = latest
+
+    def _finish_upload(self, uploaded: datetime) -> None:
+        with self._lock:
+            if self._last_uploaded is None or uploaded > self._last_uploaded:
+                self._last_uploaded = uploaded
+            latest = self._last_activity
+            still_unsent = latest is not None and latest > self._last_uploaded
+        if still_unsent and latest is not None:
+            try:
+                self._write_checkpoint(latest)
+            except OSError as exc:
+                log.error("failed to save activity checkpoint: %s", exc)
+                return
+            with self._lock:
+                self._checkpointed = latest
+            return
+        self._delete_checkpoint()
+
+    def _upload_unsent(self, *, force: bool) -> None:
+        with self._lock:
+            latest = self._last_activity
+            uploaded = self._last_uploaded
+            retry_after = self._retry_after
+        if latest is None or (uploaded is not None and latest <= uploaded):
+            return
+        now = datetime.now(timezone.utc)
+        if not force:
+            if retry_after is not None and now < retry_after:
+                return
+            idle = now - latest >= timedelta(seconds=IDLE_FLUSH_SECONDS)
+            if not should_upload_activity(
+                in_window_now=in_window(datetime.now()),
+                idle=idle,
+                has_unsent=True,
+            ):
+                return
+        try:
+            self._write_checkpoint(latest)
+        except OSError as exc:
+            log.error("failed to save activity checkpoint: %s", exc)
+        if self.log_event("activity", latest):
+            self._finish_upload(latest)
+            with self._lock:
+                self._retry_after = None
+            return
+        with self._lock:
+            self._retry_after = datetime.now(timezone.utc) + timedelta(
+                seconds=_UPLOAD_RETRY_SECONDS
+            )
+
+    def flush_pending(self) -> None:
+        """Upload the latest activity now. Used on exit and on launch."""
+        self._upload_unsent(force=True)
 
     def flush_loop(self) -> None:
         while not self.stop_event.is_set():
-            self.flush_pending()
+            self._checkpoint_unsent()
+            self._upload_unsent(force=False)
             self.stop_event.wait(FLUSH_INTERVAL_SECONDS)
 
 
@@ -519,14 +642,18 @@ def main() -> None:
     power = PowerWatch()
 
     log.info(
-        "sleep_tracker starting user=%s session=%s window=%02d:00-%02d:00 flush=%ds ssl=%s",
+        "sleep_tracker starting user=%s session=%s window=%02d:00-%02d:00 checkpoint=%ds idle_flush=%ds ssl=%s",
         USER_NAME,
         session_id,
         WINDOW_START_HOUR,
         WINDOW_END_HOUR,
         FLUSH_INTERVAL_SECONDS,
+        IDLE_FLUSH_SECONDS,
         getattr(ssl, "OPENSSL_VERSION", "unknown"),
     )
+    # A crash or kill leaves the last timestamp on disk. Send it before doing
+    # anything else so a relaunch while the user is still typing cannot drop it.
+    tracker.flush_pending()
     tracker.log_event("app_start")
 
     # Ensure the exit event fires exactly once, whether we exit via signal,

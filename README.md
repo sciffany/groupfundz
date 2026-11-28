@@ -12,7 +12,7 @@ happened, plus the timestamp.
 | event              | when                                                                 |
 |--------------------|----------------------------------------------------------------------|
 | `app_start`        | when the tracker starts (always)                                     |
-| `activity`         | timestamp of most recent input, flushed at most every 30s, only in-window |
+| `activity`         | timestamp of most recent input, saved locally every 30s. Uploaded once input has been idle for 3 minutes, at 6:00 AM, on exit, or on the next launch if that upload never landed. Only in-window |
 | `system_shutdown`  | OS is shutting down, restarting, or logging out                      |
 | `app_close`        | tracker exited *without* a system shutdown — SIGINT, `launchctl unload`, or kill |
 
@@ -70,10 +70,12 @@ tail -F ~/Library/Logs/sleep_tracker.out.log ~/Library/Logs/sleep_tracker.err.lo
 
 `out.log` gets the app's own log lines; `err.log` gets Python tracebacks
 if anything crashes. You should see an `app_start` line, a `power watch:
-listening for macOS shutdown/logout` line, then `activity` lines every
-30s while you move the mouse (after 8pm). In Neon / Prisma Studio, new
-`SleepEvent` rows (`APP_START`, then `ACTIVITY`) should appear for that
-user. After pulling tracker changes, rerun `./install-macos.sh` (or
+listening for macOS shutdown/logout` line. An `activity` line is written
+when you stop using the computer for a few minutes (after 8pm), at 6:00 AM
+if you are still active, or when the tracker exits. Moving the mouse does
+not upload on its own. In Neon / Prisma Studio, new `SleepEvent` rows
+(`APP_START`, then `ACTIVITY` once that flush happens) should appear for
+that user. After pulling tracker changes, rerun `./install-macos.sh` (or
 `launchctl kickstart`) so the running agent reloads.
 
 ### Troubleshooting
@@ -160,10 +162,11 @@ Logs go to `%LOCALAPPDATA%\SleepTracker\sleep_tracker.log`:
 Get-Content -Wait "$env:LOCALAPPDATA\SleepTracker\sleep_tracker.log"
 ```
 
-You should see an `app_start` line, then `activity` lines every 30s
-while you move the mouse (after 8pm). In Neon / Prisma Studio, new
-`SleepEvent` rows (`APP_START`, then `ACTIVITY`) should appear for
-that user.
+You should see an `app_start` line. An `activity` line is written when
+you stop using the computer for a few minutes (after 8pm), at 6:00 AM if
+you are still active, or when the tracker exits. In Neon / Prisma Studio,
+new `SleepEvent` rows (`APP_START`, then `ACTIVITY` once that flush
+happens) should appear for that user.
 
 ### 4. Managing the agent (Windows)
 
@@ -213,10 +216,10 @@ Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe'" |
   the script in the foreground to see the traceback:
   `.\.venv\Scripts\python.exe .\sleep_tracker.py`
 - `system_shutdown` may not appear at logoff — `pythonw.exe` can be
-  killed before the ingest POST finishes. Scoring still uses the last
-  `activity` row (a missing close event is *not* treated as cheating).
-  `app_start` at the next logon is the reliable signal that the previous
-  session ended.
+  killed before the ingest POST finishes. The latest activity timestamp
+  is also kept in `.sleep-tracker-pending-<username>.json` and uploaded
+  on the next launch. Scoring still uses that `activity` row (a missing
+  close event is *not* treated as cheating).
 - `Register-ScheduledTask : Access is denied` — you're trying to
   register under a different user. The install script scopes the task
   to `$env:USERNAME`; run it from the account that will actually be
@@ -299,7 +302,8 @@ python sleep_tracker.py
 | `USER_NAME`            | hostname       | must match the hunt-fund account username    |
 | `WINDOW_START_HOUR`    | `20`           | local-hour when activity logging turns on   |
 | `WINDOW_END_HOUR`      | `6`            | local-hour when activity logging turns off  |
-| `FLUSH_INTERVAL_SECONDS` | `30`         | max frequency of `activity` rows            |
+| `FLUSH_INTERVAL_SECONDS` | `30`         | how often the latest activity time is saved locally |
+| `IDLE_FLUSH_SECONDS`   | `180`          | upload activity after input has been idle this long |
 | `SLEEP_TRACKER_LOG`    | stdout         | optional local log file path                |
 
 ## Querying who was up last night
